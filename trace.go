@@ -184,6 +184,9 @@ func resolveTask(comm, tid string) string {
 	if v, ok := taskCache[tid]; ok {
 		return v
 	}
+	if len(taskCache) > 1<<16 {
+		taskCache = map[string]string{} // tid churn in long live sessions
+	}
 	v := comm
 	if b, err := os.ReadFile("/proc/" + tid + "/status"); err == nil {
 		for _, line := range strings.Split(string(b), "\n") {

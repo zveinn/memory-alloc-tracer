@@ -27,33 +27,146 @@ type attrAgg struct {
 	comms map[string]uint64
 }
 
+// ptrInfo remembers which call site allocated an object so its free event
+// (which carries only the pointer) can be attributed back.
+type ptrInfo struct {
+	site  string
+	bytes uint64
+}
+
+type kernelAlert struct {
+	when time.Time
+	msg  string
+}
+
 type liveState struct {
 	mu     sync.Mutex
 	window map[string]*attrAgg
 	events uint64
 	lost   uint64
+	// alloc/free matching: outstanding pointers and the per-site balance.
+	// A site whose net keeps climbing is leaking; one that churns at high
+	// rate but stays near zero is just hot.
+	ptrs    map[string]ptrInfo
+	siteNet map[string]int64 // unfreed bytes per alloc site since start
+	alerts  []kernelAlert    // recent memory-related kernel log events
+	nAlerts uint64
 }
 
-func (ls *liveState) swap() (map[string]*attrAgg, uint64, uint64) {
+func newLiveState() *liveState {
+	return &liveState{
+		window:  map[string]*attrAgg{},
+		ptrs:    map[string]ptrInfo{},
+		siteNet: map[string]int64{},
+	}
+}
+
+func (ls *liveState) swap() (win map[string]*attrAgg, net map[string]int64,
+	alerts []kernelAlert, nAlerts, ev, lost uint64,
+) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
-	w, ev, lost := ls.window, ls.events, ls.lost
+	win, ev, lost = ls.window, ls.events, ls.lost
 	ls.window = map[string]*attrAgg{}
 	ls.events, ls.lost = 0, 0
-	return w, ev, lost
+	net = make(map[string]int64, len(ls.siteNet))
+	for k, v := range ls.siteNet {
+		if v != 0 {
+			net[k] = v
+		}
+	}
+	return win, net, append([]kernelAlert(nil), ls.alerts...), ls.nAlerts, ev, lost
+}
+
+// maxTrackedPtrs bounds the pointer table; when a workload outruns it the
+// table resets and net totals become approximate rather than the process
+// eating the host it is diagnosing.
+const maxTrackedPtrs = 1 << 20
+
+func (ls *liveState) recAlloc(site, ptr, comm string, bytes uint64) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	a := ls.window[site]
+	if a == nil {
+		a = &attrAgg{comms: map[string]uint64{}}
+		ls.window[site] = a
+	}
+	a.count++
+	a.bytes += bytes
+	a.comms[comm]++
+	ls.events++
+	if ptr == "" {
+		return
+	}
+	if len(ls.ptrs) >= maxTrackedPtrs {
+		ls.ptrs = map[string]ptrInfo{}
+	}
+	ls.ptrs[ptr] = ptrInfo{site: site, bytes: bytes}
+	ls.siteNet[site] += int64(bytes)
+}
+
+func (ls *liveState) recFree(ptr string) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	ls.events++
+	if pi, ok := ls.ptrs[ptr]; ok {
+		ls.siteNet[pi.site] -= int64(pi.bytes)
+		delete(ls.ptrs, ptr)
+	}
+}
+
+func (ls *liveState) recAlert(msg string) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	ls.nAlerts++
+	ls.alerts = append(ls.alerts, kernelAlert{when: time.Now(), msg: msg})
+	if len(ls.alerts) > 3 {
+		ls.alerts = ls.alerts[len(ls.alerts)-3:]
+	}
+}
+
+// kmsgAlertRe matches kernel log lines that signal memory trouble the
+// moment it happens.
+var kmsgAlertRe = regexp.MustCompile(
+	`invoked oom-killer|Out of memory|Memory cgroup out of memory|page allocation failure|blocked for more than|soft lockup`)
+
+// watchKmsg tails future kernel messages (the backlog is the batch run's
+// job) and records memory-related alerts until process exit.
+func watchKmsg(ls *liveState) {
+	f, err := os.Open("/dev/kmsg")
+	if err != nil {
+		return
+	}
+	if _, err := f.Seek(0, 2); err != nil { // SEEK_END: new messages only
+		f.Close()
+		return
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1<<20)
+	for sc.Scan() {
+		if _, msg, ok := strings.Cut(sc.Text(), ";"); ok && kmsgAlertRe.MatchString(msg) {
+			ls.recAlert(msg)
+		}
+	}
 }
 
 // liveSnap is one point-in-time reading of every data source the grid shows.
 type liveSnap struct {
-	slabs []*slabCache
-	mi    meminfo
-	vm    map[string]uint64
-	frag  []*zoneFrag
+	slabs    []*slabCache
+	mi       meminfo
+	vm       map[string]uint64
+	frag     []*zoneFrag
+	psiMem   psiStats
+	shr      map[string]uint64 // shrinker group -> reclaimable objects
+	procRSS  map[int]uint64    // pid -> RSS KB
+	procName map[int]string
 }
 
 var vmKeys = []string{
 	"pgscan_kswapd", "pgscan_direct", "pgsteal_kswapd", "pgsteal_direct",
 	"compact_stall", "compact_success", "compact_fail", "oom_kill", "pgmajfault",
+	"workingset_refault_file", "workingset_refault_anon",
+	"allocstall_dma", "allocstall_dma32", "allocstall_normal", "allocstall_movable", "allocstall_device",
 }
 
 func takeSnap() (*liveSnap, error) {
@@ -62,12 +175,66 @@ func takeSnap() (*liveSnap, error) {
 		return nil, err
 	}
 	mi, _ := readMeminfo()
-	return &liveSnap{
-		slabs: slabs,
-		mi:    mi,
-		vm:    readVMStat(vmKeys...),
-		frag:  readFragmentation(),
-	}, nil
+	s := &liveSnap{
+		slabs:  slabs,
+		mi:     mi,
+		vm:     readVMStat(vmKeys...),
+		frag:   readFragmentation(),
+		psiMem: readPSI("memory"),
+		shr:    readShrinkerGroups(),
+	}
+	s.procRSS, s.procName = readProcRSSSnap()
+	return s, nil
+}
+
+// readShrinkerGroups snapshots every debugfs shrinker count, aggregated by
+// type ("xfs-buf", "sb-xfs", ...). Falling counts under pressure mean
+// reclaim is working; flat counts while pgscan climbs mean it is stalled.
+func readShrinkerGroups() map[string]uint64 {
+	counts, err := readShrinkerCounts("")
+	if err != nil {
+		return nil
+	}
+	out := map[string]uint64{}
+	for name, n := range counts {
+		out[shrinkerGroupName(name)] += n
+	}
+	return out
+}
+
+// readProcRSSSnap grabs RSS for every process (one statm read each) so the
+// grid can show which processes grew during the window.
+func readProcRSSSnap() (map[int]uint64, map[int]string) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, nil
+	}
+	pageKB := uint64(os.Getpagesize()) / 1024
+	rss := map[int]uint64{}
+	names := map[int]string{}
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/statm")
+		if err != nil {
+			continue
+		}
+		f := strings.Fields(string(b))
+		if len(f) < 2 {
+			continue
+		}
+		pages, err := strconv.ParseUint(f[1], 10, 64)
+		if err != nil || pages == 0 {
+			continue
+		}
+		rss[pid] = pages * pageKB
+		if c, err := os.ReadFile("/proc/" + e.Name() + "/comm"); err == nil {
+			names[pid] = strings.TrimSpace(string(c))
+		}
+	}
+	return rss, names
 }
 
 func runLive(interval time.Duration) int {
@@ -91,10 +258,15 @@ func runLive(interval time.Duration) int {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 
-	// Enable the kmem allocation tracepoints unfiltered (clearing any
-	// pre-existing filter); originals are saved first and restored on any
-	// exit path, including panic and signal.
-	events := []string{"kmem/kmalloc", "kmem/kmalloc_node", "kmem/kmem_cache_alloc", "kmem/kmem_cache_alloc_node"}
+	// Enable the kmem allocation AND free tracepoints unfiltered (clearing
+	// any pre-existing filter); originals are saved first and restored on
+	// any exit path, including panic and signal. Free events carry the
+	// pointer that links them back to their allocation site.
+	events := []string{
+		"kmem/kmalloc", "kmem/kmalloc_node",
+		"kmem/kmem_cache_alloc", "kmem/kmem_cache_alloc_node",
+		"kmem/kfree", "kmem/kmem_cache_free",
+	}
 	enabled := 0
 	for _, ev := range events {
 		basePath := tr + "/events/" + ev
@@ -114,6 +286,11 @@ func runLive(interval time.Duration) int {
 		fmt.Fprintln(os.Stderr, "could not enable kmem tracepoints")
 		return 1
 	}
+	// Bigger per-cpu ring buffer: with free events enabled the default
+	// fills fast, and LOST events break alloc/free matching.
+	if rev.saveFile(tr+"/buffer_size_kb") == nil {
+		_ = os.WriteFile(tr+"/buffer_size_kb", []byte("4096"), 0o600)
+	}
 
 	pipe, err := os.Open(tr + "/trace_pipe")
 	if err != nil {
@@ -122,8 +299,9 @@ func runLive(interval time.Duration) int {
 	}
 	defer pipe.Close()
 
-	ls := &liveState{window: map[string]*attrAgg{}}
+	ls := newLiveState()
 	go liveReader(pipe, ls, loadKallsyms())
+	go watchKmsg(ls)
 
 	// Alternate screen + hidden cursor; restored on every exit path.
 	fmt.Print("\033[?1049h\033[?25l")
@@ -131,7 +309,7 @@ func runLive(interval time.Duration) int {
 
 	start := time.Now()
 	prev := base
-	renderGrid(start, interval, base, prev, prev, map[string]*attrAgg{}, 0, 0)
+	renderGrid(start, interval, base, prev, prev, map[string]*attrAgg{}, nil, nil, 0, 0, 0)
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
@@ -143,12 +321,14 @@ func runLive(interval time.Duration) int {
 			if err != nil {
 				continue
 			}
-			w, ev, lost := ls.swap()
-			renderGrid(start, interval, base, prev, cur, w, ev, lost)
+			w, net, alerts, nAlerts, ev, lost := ls.swap()
+			renderGrid(start, interval, base, prev, cur, w, net, alerts, nAlerts, ev, lost)
 			prev = cur
 		}
 	}
 }
+
+var rePtr = regexp.MustCompile(`ptr=(\S+)`)
 
 func liveReader(f *os.File, ls *liveState, st *symtab) {
 	sc := bufio.NewScanner(f)
@@ -159,6 +339,14 @@ func liveReader(f *os.File, ls *liveState, st *symtab) {
 			ls.mu.Lock()
 			ls.lost += parseLost(line)
 			ls.mu.Unlock()
+			continue
+		}
+		// Free events carry no size; the pointer links them back to the
+		// site recorded at allocation time.
+		if strings.Contains(line, " kfree:") || strings.Contains(line, " kmem_cache_free:") {
+			if pm := rePtr.FindStringSubmatch(line); pm != nil {
+				ls.recFree(pm[1])
+			}
 			continue
 		}
 		m := reBytes.FindStringSubmatch(line)
@@ -185,17 +373,11 @@ func liveReader(f *os.File, ls *liveState, st *symtab) {
 		if cm := reComm.FindStringSubmatch(line); cm != nil {
 			comm = resolveTask(strings.TrimSpace(cm[1]), cm[2])
 		}
-		ls.mu.Lock()
-		a := ls.window[site]
-		if a == nil {
-			a = &attrAgg{comms: map[string]uint64{}}
-			ls.window[site] = a
+		ptr := ""
+		if pm := rePtr.FindStringSubmatch(line); pm != nil {
+			ptr = pm[1]
 		}
-		a.count++
-		a.bytes += b
-		a.comms[comm]++
-		ls.events++
-		ls.mu.Unlock()
+		ls.recAlloc(site, ptr, comm, b)
 	}
 }
 
@@ -215,11 +397,12 @@ func parseLost(line string) uint64 {
 // ---- grid rendering ----
 
 func renderGrid(start time.Time, interval time.Duration,
-	base, prev, cur *liveSnap, w map[string]*attrAgg, ev, lost uint64,
+	base, prev, cur *liveSnap, w map[string]*attrAgg, net map[string]int64,
+	alerts []kernelAlert, nAlerts, ev, lost uint64,
 ) {
 	rows, cols := termSize()
 	halfW := (cols - 3) / 2
-	body := rows - 2 // header line + spare
+	body := rows - 3 // header + alert line + spare
 	topH := body / 2
 	botH := body - topH
 
@@ -232,10 +415,18 @@ func renderGrid(start time.Time, interval time.Duration,
 		b.WriteString(yellow(fmt.Sprintf(" · LOST %d", lost)))
 	}
 	b.WriteString(dim("   Ctrl-C quits, settings auto-restore\n"))
+	if nAlerts > 0 && len(alerts) > 0 {
+		last := alerts[len(alerts)-1]
+		b.WriteString(red(fmt.Sprintf(" ⚠ kernel: %d memory event(s) · %s %s",
+			nAlerts, last.when.Format("15:04:05"), clip(last.msg, max(cols-40, 20)))))
+		b.WriteString("\n")
+	} else {
+		b.WriteString(dim(" kernel log: quiet (watching for oom-kills / allocation failures / hung tasks)\n"))
+	}
 
 	tl := paneSlab(halfW, topH, base, prev, cur)
 	tr := paneVM(halfW, topH, prev, cur)
-	bl := paneSites(halfW, botH, w, interval)
+	bl := paneSites(halfW, botH, w, net, interval, prev, cur)
 	br := paneFrag(halfW, botH, prev, cur)
 
 	sep := dim("│")
@@ -337,14 +528,46 @@ func paneVM(w, h int, prev, cur *liveSnap) []string {
 		mem("SUnreclaim", "SUnreclaim", true),
 		fmt.Sprintf(" %-11s %10s  Writeback %s", "Dirty", humanKB(cur.mi["Dirty"]), humanKB(cur.mi["Writeback"])),
 	)
-	dv := func(k string) uint64 { return cur.vm[k] - prev.vm[k] }
-	scan := fmt.Sprintf(" pgscan      kswapd +%d · direct +%d", dv("pgscan_kswapd"), dv("pgscan_direct"))
-	if dv("pgscan_direct") > 0 {
+	// Counter resets (or a key missing from one snapshot) must not
+	// underflow into absurd deltas.
+	dv := func(k string) uint64 {
+		c, p := cur.vm[k], prev.vm[k]
+		if c < p {
+			return 0
+		}
+		return c - p
+	}
+	stalls := dv("allocstall_dma") + dv("allocstall_dma32") + dv("allocstall_normal") +
+		dv("allocstall_movable") + dv("allocstall_device")
+	scan := fmt.Sprintf(" pgscan      kswapd +%d · direct +%d · stall +%d",
+		dv("pgscan_kswapd"), dv("pgscan_direct"), stalls)
+	if dv("pgscan_direct") > 0 || stalls > 0 {
 		scan = yellow(scan) // direct reclaim = allocations are stalling
 	}
-	out = append(out, scan,
-		fmt.Sprintf(" pgsteal     kswapd +%d · direct +%d", dv("pgsteal_kswapd"), dv("pgsteal_direct")),
-	)
+	// Reclaim efficiency: pages freed per page scanned. Low efficiency
+	// means the kernel is scanning frantically and finding nothing — the
+	// signature of thrash right before OOM.
+	steal := fmt.Sprintf(" pgsteal     kswapd +%d · direct +%d", dv("pgsteal_kswapd"), dv("pgsteal_direct"))
+	if scanTot := dv("pgscan_kswapd") + dv("pgscan_direct"); scanTot > 0 {
+		eff := float64(dv("pgsteal_kswapd")+dv("pgsteal_direct")) / float64(scanTot) * 100
+		effS := fmt.Sprintf(" · eff %.0f%%", eff)
+		switch {
+		case eff < 20:
+			effS = red(effS)
+		case eff < 50:
+			effS = yellow(effS)
+		}
+		steal += effS
+	}
+	out = append(out, scan, steal)
+	// Refaults = pages reclaimed and needed again — reclaim is eating the
+	// working set, not cold cache.
+	refault := fmt.Sprintf(" refault     file +%d · anon +%d",
+		dv("workingset_refault_file"), dv("workingset_refault_anon"))
+	if dv("workingset_refault_file")+dv("workingset_refault_anon") > 10000 {
+		refault = yellow(refault)
+	}
+	out = append(out, refault)
 	comp := fmt.Sprintf(" compaction  stall +%d · ok +%d · fail +%d",
 		dv("compact_stall"), dv("compact_success"), dv("compact_fail"))
 	if dv("compact_fail") > 0 {
@@ -357,16 +580,77 @@ func paneVM(w, h int, prev, cur *liveSnap) []string {
 	}
 	out = append(out, oom,
 		fmt.Sprintf(" majfault    +%d", dv("pgmajfault")))
+	if cur.psiMem.ok {
+		p := cur.psiMem
+		psiLine := fmt.Sprintf(" psi mem     some %.2f%% · full %.2f%% (10s)", p.some.avg10, p.full.avg10)
+		switch {
+		case p.full.avg10 >= 10:
+			psiLine = red(psiLine)
+		case p.full.avg10 >= 1 || p.some.avg10 >= 10:
+			psiLine = yellow(psiLine)
+		}
+		out = append(out, psiLine)
+	}
+	// Shrinker-held caches (invisible to MemAvailable): falling under
+	// pressure = reclaim working; flat while pgscan climbs = stalled.
+	if len(cur.shr) > 0 {
+		type kv struct {
+			name string
+			n    uint64
+		}
+		var s []kv
+		for k, v := range cur.shr {
+			if v > 0 {
+				s = append(s, kv{k, v})
+			}
+		}
+		sort.Slice(s, func(i, j int) bool { return s[i].n > s[j].n })
+		for i, e := range s {
+			if i >= 3 || len(out) >= h {
+				break
+			}
+			var d int64
+			if p, ok := prev.shr[e.name]; ok {
+				d = int64(e.n) - int64(p)
+			}
+			trend := dim("·")
+			switch {
+			case d > 0:
+				trend = yellow("↑")
+			case d < 0:
+				trend = green("↓")
+			}
+			out = append(out, fmt.Sprintf(" shrinker    %-12s %10s  %+d %s",
+				clip(e.name, 12), humanCount(e.n), d, trend))
+		}
+	}
 	if len(out) > h {
 		out = out[:h]
 	}
 	return out
 }
 
-// paneSites: hottest allocation call sites in the last window.
-func paneSites(w, h int, win map[string]*attrAgg, interval time.Duration) []string {
-	out := []string{cyan(rule(fmt.Sprintf("TOP ALLOCATION SITES (last %s)", interval), w))}
-	out = append(out, dim(fmt.Sprintf(" %8s %8s  %-30s %s", "RATE/s", "BYTES", "CALL SITE", "BY")))
+// humanCount renders large object counts compactly (25.4M).
+func humanCount(n uint64) string {
+	switch {
+	case n >= 1e9:
+		return fmt.Sprintf("%.1fG", float64(n)/1e9)
+	case n >= 1e6:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1e3:
+		return fmt.Sprintf("%.1fK", float64(n)/1e3)
+	}
+	return strconv.FormatUint(n, 10)
+}
+
+// paneSites: hottest allocation call sites in the last window, with the
+// net unfreed bytes per site since start. High rate + net near zero is a
+// hot path; climbing net is a leak candidate.
+func paneSites(w, h int, win map[string]*attrAgg, net map[string]int64,
+	interval time.Duration, prev, cur *liveSnap,
+) []string {
+	out := []string{cyan(rule(fmt.Sprintf("ALLOCATION SITES (last %s · NET = unfreed since start)", interval), w))}
+	out = append(out, dim(fmt.Sprintf(" %7s %8s %9s  %-26s %s", "RATE/s", "BYTES", "NET", "CALL SITE", "BY")))
 	type siteRow struct {
 		site string
 		a    *attrAgg
@@ -379,15 +663,66 @@ func paneSites(w, h int, win map[string]*attrAgg, interval time.Duration) []stri
 	if len(sites) == 0 {
 		out = append(out, dim(" collecting..."))
 	}
+	bodyH := h - 2 // reserve the bottom for rss movers
 	for _, s := range sites {
-		if len(out) >= h {
+		if len(out) >= bodyH {
 			break
 		}
-		out = append(out, fmt.Sprintf(" %8.0f %8s  %-30s %s",
-			float64(s.a.count)/interval.Seconds(), human(float64(s.a.bytes)),
-			clip(s.site, 30), clip(topComms(s.a.comms, 1), max(w-52, 8))))
+		n := net[s.site]
+		netS := fmt.Sprintf("%9s", human(float64(n)))
+		switch {
+		case n > 100<<20:
+			netS = red(netS)
+		case n > 10<<20:
+			netS = yellow(netS)
+		case n < 0:
+			netS = dim(netS) // freed objects allocated before we started
+		}
+		out = append(out, fmt.Sprintf(" %7.0f %8s %s  %-26s %s",
+			float64(s.a.count)/interval.Seconds(), human(float64(s.a.bytes)), netS,
+			clip(s.site, 26), clip(topComms(s.a.comms, 1), max(w-56, 8))))
+	}
+	if movers := topRSSMovers(prev, cur, 3); movers != "" && h >= 4 {
+		out = append(out, dim(" rss movers:"), " "+clip(movers, w-2))
 	}
 	return out
+}
+
+// topRSSMovers names the processes whose RSS grew most during the window.
+func topRSSMovers(prev, cur *liveSnap, n int) string {
+	if prev == nil || cur == nil || len(cur.procRSS) == 0 || len(prev.procRSS) == 0 {
+		return ""
+	}
+	type mover struct {
+		pid   int
+		delta int64
+	}
+	var m []mover
+	for pid, rss := range cur.procRSS {
+		p, ok := prev.procRSS[pid]
+		if !ok {
+			continue // new process; its whole RSS is not window growth
+		}
+		if d := int64(rss) - int64(p); d > 0 {
+			m = append(m, mover{pid, d})
+		}
+	}
+	if len(m) == 0 {
+		return ""
+	}
+	sort.Slice(m, func(i, j int) bool { return m[i].delta > m[j].delta })
+	var parts []string
+	for i, mv := range m {
+		if i >= n {
+			break
+		}
+		name := cur.procName[mv.pid]
+		if name == "" {
+			name = "?"
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d +%s", name, mv.pid, human(float64(mv.delta)*1024)))
+	}
+	return strings.Join(parts, " · ")
 }
 
 // paneFrag: per-order free-block availability for zone Normal — the exact

@@ -74,12 +74,26 @@ func run(sample time.Duration, noTrace bool, topSlabs, topProcs, nCulprits int) 
 		printCulprits(culpritCaches, sysfs)
 	}
 
-	procs := readProcs()
+	printDentryState()
+
+	procs := readProcs(mi["MemTotal"])
 	printProcs(procs, topProcs)
-	printCgroupSlab(12, mi["Slab"])
+	cgs := readCgroupSlab()
+	printCgroupSlab(cgs, 12, mi["Slab"])
+	printCgroupLimits(cgs)
+
+	printNUMA()
+	printShrinkers(mi["MemTotal"])
+	printPSI()
+	printVMSettings(mi)
+	printSockMem(mi["MemTotal"])
+	printBDI()
+	printAllocinfo(mi["MemTotal"])
 
 	zones := readFragmentation()
 	printFrag(zones)
+
+	printOOMLog(readVMStat("oom_kill")["oom_kill"])
 
 	// Observation window: slab growth is measured read-only; live tracing
 	// additionally needs root and permission to touch tracefs.
@@ -128,6 +142,7 @@ func run(sample time.Duration, noTrace bool, topSlabs, topProcs, nCulprits int) 
 	}
 
 	printSummary(mi, slabs, sysfs, lockstep, culpritCaches, procs, zones, growth, attr)
+	printWarnings()
 	return 0
 }
 
@@ -150,6 +165,13 @@ func printGrowth(culprits []*slabCache, growth map[string]slabGrowth, window tim
 		}
 		fmt.Printf("  %-26s %+12d objs  %12s  %s\n",
 			c.name, g.deltaObjs, human(float64(g.deltaBytes)), trend)
+		// Growth over a seconds-scale window is only alarming when it
+		// extrapolates to filling RAM within hours.
+		perHour := float64(g.deltaBytes) / window.Seconds() * 3600
+		if perHour > 1<<30 {
+			warnf(sevWarn, "if sustained this fills RAM — see live attribution for the allocating call site",
+				"slab cache %s is growing at ~%s/hour", c.name, human(perHour))
+		}
 	}
 	fmt.Println()
 }
@@ -177,9 +199,45 @@ func printSummary(mi meminfo, slabs []*slabCache, sysfs *slabSysfs,
 		fmt.Printf("  %s slab %s = %.1f%% of RAM  (R %s / U %s)\n",
 			sev(slabPct, 25, 50), humanKB(slabKB), slabPct,
 			humanKB(mi["SReclaimable"]), humanKB(mi["SUnreclaim"]))
+		if slabPct >= 25 {
+			s := sevWarn
+			if slabPct >= 50 {
+				s = sevCrit
+			}
+			warnf(s, "see the slab, cgroup, and culprit sections for the owner",
+				"slab holds %s (%.0f%% of RAM; unreclaimable %s)",
+				humanKB(slabKB), slabPct, humanKB(mi["SUnreclaim"]))
+		}
 		availPct := float64(mi["MemAvailable"]) / float64(total) * 100
 		fmt.Printf("  %s available %s = %.1f%% of RAM\n",
 			sev(100-availPct, 80, 93), humanKB(mi["MemAvailable"]), availPct)
+		if availPct <= 20 {
+			s := sevWarn
+			if availPct <= 7 {
+				s = sevCrit
+			}
+			warnf(s, "MemAvailable does not count shrinker-held memory (xfs-buf etc.) — the true headroom may be larger; verify with the shrinker section",
+				"MemAvailable is %s (%.1f%% of RAM)", humanKB(mi["MemAvailable"]), availPct)
+		}
+	}
+
+	// xfs_buf slab entries are only headers; the 4-16KB metadata blocks
+	// they reference appear in no /proc/meminfo counter. The buffer
+	// shrinker's count is the only figure the kernel reports for them.
+	// (When debugfs is unreadable the SHRINKERS section prints the manual
+	// commands.)
+	if counts, err := readShrinkerCounts("xfs-buf:"); err == nil && len(counts) > 0 {
+		var bufs uint64
+		for _, n := range counts {
+			bufs += n
+		}
+		lowKB, highKB := bufs*4, bufs*16 // metadata buffers are 4-16KB
+		pct := float64(0)
+		if total > 0 {
+			pct = float64(lowKB) / float64(total) * 100
+		}
+		fmt.Printf("  %s xfs-buf shrinker: %d reclaimable buffers on %d drives — %s-%s of buffer pages meminfo does not count\n",
+			sev(pct, 25, 50), bufs, len(counts), humanKB(lowKB), humanKB(highKB))
 	}
 
 	if len(culprits) > 0 {
@@ -215,6 +273,9 @@ func printSummary(mi meminfo, slabs []*slabCache, sysfs *slabSysfs,
 		case order < 3 && exact:
 			fmt.Printf("  %s zone Normal(n%s): max usable block order %d (%s) — 32KB kernel allocs WILL fail\n",
 				tCrit(), z.node, order, humanKB(pageKB<<order))
+			warnf(sevCrit, "order-3+ allocations (network jumbo frames, some drivers) fail with memory free — the OOM-with-free-memory precursor; compaction cannot fix Unmovable fragmentation",
+				"zone Normal node %s is fragmented: largest usable block is order %d (%s)",
+				z.node, order, humanKB(pageKB<<order))
 		case order < 3:
 			fmt.Printf("  %s zone Normal(n%s): max free block order %d %s\n",
 				tWarn(), z.node, order, dim("(approx — rerun as root)"))
@@ -254,8 +315,8 @@ func printSummary(mi meminfo, slabs []*slabCache, sysfs *slabSysfs,
 
 	if len(procs) > 0 && !procs[0].immune() {
 		p := procs[0]
-		fmt.Printf("  %s next OOM victim: %s pid %d (%s)\n",
-			tInfo(), bold(p.name), p.pid, humanKB(p.badness*4))
+		fmt.Printf("  %s next OOM victim: %s pid %d (rss %s, oom_score_adj %d)\n",
+			tInfo(), bold(p.name), p.pid, humanKB(p.rssKB), p.oomAdj)
 		var sumRSS uint64
 		for _, pp := range procs {
 			sumRSS += pp.rssKB

@@ -59,6 +59,9 @@ func printOverview(mi meminfo) {
 		{"Buffers", "Buffers"},
 		{"Anonymous", "AnonPages"},
 		{"Shmem", "Shmem"},
+		{"Unevictable", "Unevictable"},
+		{"  mlocked", "Mlocked"},
+		{"Hugetlb", "Hugetlb"},
 		{"Slab total", "Slab"},
 		{"  reclaimable", "SReclaimable"},
 		{"  unreclaimable", "SUnreclaim"},
@@ -81,11 +84,30 @@ func printOverview(mi meminfo) {
 		fmt.Printf("  %-16s %12s%s\n", r.label, humanKB(v), pct)
 	}
 	accounted := mi["MemFree"] + mi["Cached"] + mi["Buffers"] + mi["AnonPages"] +
-		mi["Slab"] + mi["PageTables"] + mi["KernelStack"] + mi["VmallocUsed"] + mi["Percpu"]
+		mi["Slab"] + mi["PageTables"] + mi["KernelStack"] + mi["VmallocUsed"] +
+		mi["Percpu"] + mi["Hugetlb"]
 	if total > accounted {
-		fmt.Printf("  %-16s %12s  (drivers, hugepages, untracked)\n", "Other", humanKB(total-accounted))
+		other := total - accounted
+		fmt.Printf("  %-16s %12s  (drivers, alloc_pages, untracked)\n", "Other", humanKB(other))
+		if other > total*15/100 {
+			warnf(sevWarn, "kernel memory outside every meminfo category — see SHRINKERS (xfs-buf data pages live here) and /proc/allocinfo; GPU/dma-buf also lands here",
+				"%s (%.0f%% of RAM) is in no meminfo category", humanKB(other), float64(other)/float64(total)*100)
+		}
 	}
 	fmt.Println()
+
+	if hc := mi["HardwareCorrupted"]; hc > 0 {
+		warnf(sevWarn, "the kernel has retired pages for memory errors — check EDAC counters / mcelog / BMC event log",
+			"HardwareCorrupted: %s of RAM offlined", humanKB(hc))
+	}
+	if total > 0 && mi["Mlocked"] > total/20 {
+		warnf(sevWarn, "mlocked memory can never be reclaimed or swapped — see the LOCKED column in the process table",
+			"%s is mlocked (>5%% of RAM)", humanKB(mi["Mlocked"]))
+	}
+	if ht, hf := mi["HugePages_Total"], mi["HugePages_Free"]; ht > 0 && hf == ht {
+		warnf(sevInfo, "hugepage pool is allocated but no process uses it — vm.nr_hugepages fences this memory off from everything else",
+			"%s reserved in hugepages, all unused", humanKB(mi["Hugetlb"]))
+	}
 }
 
 // zoneFrag describes free-memory fragmentation for one memory zone.
@@ -309,34 +331,99 @@ func (z *zoneFrag) maxUsableOrder() (order int, exact bool) {
 	return order, false
 }
 
+// orderLabel renders a buddy block size compactly: "4K", "64K", "4M".
+func orderLabel(kb uint64) string {
+	if kb >= 1024 {
+		return strconv.FormatUint(kb/1024, 10) + "M"
+	}
+	return strconv.FormatUint(kb, 10) + "K"
+}
+
 func printFrag(zones []*zoneFrag) {
 	section("PHYSICAL FRAGMENTATION (buddy allocator)")
-	pageKB := uint64(os.Getpagesize()) / 1024
-	for _, z := range zones {
-		fmt.Printf("  Node %s zone %-8s free blocks per order:", z.node, z.zone)
-		for _, n := range z.buddy {
-			fmt.Printf(" %d", n)
-		}
+	if len(zones) == 0 {
+		fmt.Println(dim("  /proc/buddyinfo unavailable"))
 		fmt.Println()
-		order, exact := z.maxUsableOrder()
-		if order >= 0 {
-			qual := "largest block usable by normal allocations"
-			if !exact {
-				qual = "largest free block (incl. reserves; run as root for exact view)"
-			}
-			fmt.Printf("    %s: order %d (%s contiguous)\n", qual, order, humanKB(pageKB<<order))
+		return
+	}
+	pageKB := uint64(os.Getpagesize()) / 1024
+	maxOrders := 0
+	exact := false
+	for _, z := range zones {
+		if len(z.buddy) > maxOrders {
+			maxOrders = len(z.buddy)
 		}
+		if z.havePagetype {
+			exact = true
+		}
+	}
+	if exact {
+		fmt.Println(dim("  free blocks per order, usable by normal allocations (HighAtomic/CMA excluded)"))
+	} else {
+		fmt.Println(dim("  free blocks per order, all migrate types (run as root to exclude reserves)"))
+	}
+
+	head := fmt.Sprintf("  %-11s", "ZONE")
+	for o := 0; o < maxOrders; o++ {
+		head += fmt.Sprintf(" %6s", orderLabel(pageKB<<o))
+	}
+	fmt.Println(dim(head + "  LARGEST"))
+
+	for _, z := range zones {
+		counts := z.buddy
+		if z.havePagetype {
+			counts = z.usable
+		}
+		row := fmt.Sprintf("  %-11s", "n"+z.node+" "+z.zone)
+		for o := 0; o < maxOrders; o++ {
+			var n uint64
+			if o < len(counts) {
+				n = counts[o]
+			}
+			cell := fmt.Sprintf(" %6d", n)
+			if z.havePagetype && n == 0 && o >= 3 {
+				cell = red(cell) // nothing usable at this order
+			}
+			row += cell
+		}
+		order, zoneExact := z.maxUsableOrder()
+		largest := "none"
+		if order >= 0 {
+			largest = humanKB(pageKB << order)
+		}
+		largest = fmt.Sprintf("  %7s", largest)
+		switch {
+		case order < 3:
+			largest = red(largest + " ✗")
+		case order < 5:
+			largest = yellow(largest)
+		default:
+			largest = green(largest)
+		}
+		if !zoneExact {
+			largest += dim(" ~")
+		}
+		fmt.Println(row + largest)
+	}
+
+	// Per-zone context worth a line: fenced-off reserves and how much of
+	// the zone compaction can never defragment.
+	for _, z := range zones {
+		var notes []string
 		if z.highAtomicKB > 0 {
-			fmt.Printf("    HighAtomic reserve (off-limits to normal allocations): %s\n", humanKB(z.highAtomicKB))
+			notes = append(notes, fmt.Sprintf("HighAtomic reserve %s (off-limits to normal allocations)", humanKB(z.highAtomicKB)))
 		}
 		if z.totalBlocks > 0 {
 			un := z.blocksByType["Unmovable"]
-			fmt.Printf("    pageblocks: %d total, %.1f%% Unmovable (slab/kernel — compaction cannot move these)\n",
-				z.totalBlocks, float64(un)/float64(z.totalBlocks)*100)
+			notes = append(notes, fmt.Sprintf("pageblocks %.0f%% Unmovable (slab/kernel — compaction cannot fix)",
+				float64(un)/float64(z.totalBlocks)*100))
+		}
+		if len(notes) > 0 {
+			fmt.Printf("  %-11s %s\n", "n"+z.node+" "+z.zone, dim(strings.Join(notes, " · ")))
 		}
 	}
 	if vs := readVMStat("compact_stall", "compact_fail", "compact_success"); len(vs) > 0 {
-		fmt.Printf("  compaction since boot: stalls=%d success=%d fail=%d\n",
+		fmt.Printf("  compaction since boot: stalls %d · success %d · fail %d\n",
 			vs["compact_stall"], vs["compact_success"], vs["compact_fail"])
 	}
 	fmt.Println()

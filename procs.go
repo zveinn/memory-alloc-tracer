@@ -19,13 +19,13 @@ type procInfo struct {
 	pteKB   uint64
 	vszKB   uint64
 	oomAdj  int
-	badness uint64 // pages, before oom_score_adj scaling
+	badness uint64 // pages, including oom_score_adj scaling
 	bpfFDs  int    // BPF/perf-event fds held; -1 = unreadable
 }
 
 func (p *procInfo) immune() bool { return p.oomAdj <= -1000 }
 
-func readProcs() []*procInfo {
+func readProcs(totalRAMKB uint64) []*procInfo {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
@@ -36,7 +36,7 @@ func readProcs() []*procInfo {
 		if err != nil {
 			continue
 		}
-		p := readOneProc(pid)
+		p := readOneProc(pid, totalRAMKB)
 		if p != nil {
 			out = append(out, p)
 		}
@@ -52,7 +52,7 @@ func readProcs() []*procInfo {
 	return out
 }
 
-func readOneProc(pid int) *procInfo {
+func readOneProc(pid int, totalRAMKB uint64) *procInfo {
 	dir := "/proc/" + strconv.Itoa(pid)
 	st, err := os.ReadFile(dir + "/status")
 	if err != nil {
@@ -86,9 +86,44 @@ func readOneProc(pid int) *procInfo {
 	if b, err := os.ReadFile(dir + "/oom_score_adj"); err == nil {
 		p.oomAdj, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}
-	p.badness = (p.rssKB + p.swapKB + p.pteKB) / 4 // KB -> 4K pages
+	// Mirror oom_badness(): pages of RSS+swap+pagetables, then
+	// oom_score_adj shifts the score by adj/1000 of total RAM; eligible
+	// tasks never score below 1.
+	points := int64(p.rssKB+p.swapKB+p.pteKB) / 4 // KB -> 4K pages
+	points += int64(p.oomAdj) * int64(totalRAMKB/4) / 1000
+	if points < 1 {
+		points = 1
+	}
+	p.badness = uint64(points)
 	p.bpfFDs = countSpecialFDs(dir + "/fd")
 	return p
+}
+
+// readSmapsRollup returns PSS and locked KB for one process. PSS divides
+// shared pages among their mappers, so it sums to real usage where RSS
+// double-counts; Locked is memory reclaim can never touch.
+func readSmapsRollup(pid int) (pssKB, lockedKB uint64, ok bool) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/smaps_rollup")
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch fields[0] {
+		case "Pss:":
+			pssKB = v
+		case "Locked:":
+			lockedKB = v
+		}
+	}
+	return pssKB, lockedKB, true
 }
 
 // countSpecialFDs counts open BPF program/map/link and perf-event fds —
@@ -117,8 +152,8 @@ func countSpecialFDs(fdDir string) int {
 
 func printProcs(procs []*procInfo, n int) {
 	section(fmt.Sprintf("PROCESS ALLOCATIONS (oom_badness kill order, top %d)", n))
-	fmt.Printf("  %3s %-22s %8s %10s %9s %8s %10s %6s %10s %8s\n",
-		"#", "NAME", "PID", "RSS", "SWAP", "PGTBL", "VSZ", "ADJ", "BADNESS", "BPF/PERF")
+	fmt.Printf("  %3s %-22s %8s %10s %10s %9s %9s %8s %6s %10s %8s\n",
+		"#", "NAME", "PID", "RSS", "PSS", "LOCKED", "SWAP", "PGTBL", "ADJ", "BADNESS", "BPF/PERF")
 	var totalRSS, totalSwap uint64
 	shown := 0
 	for i, p := range procs {
@@ -139,12 +174,19 @@ func printProcs(procs []*procInfo, n int) {
 		case p.bpfFDs < 0:
 			bpf = "?"
 		}
-		fmt.Printf("  %3d %-22s %8d %10s %9s %8s %10s %6d %10s %8s\n",
-			i+1, p.name, p.pid, humanKB(p.rssKB), humanKB(p.swapKB),
-			humanKB(p.pteKB), humanKB(p.vszKB), p.oomAdj, badness, bpf)
+		// smaps_rollup walks the VMA list on read — do it only for
+		// displayed rows.
+		pss, locked := "-", "-"
+		if pssKB, lockedKB, ok := readSmapsRollup(p.pid); ok {
+			pss, locked = humanKB(pssKB), humanKB(lockedKB)
+		}
+		fmt.Printf("  %3d %-22s %8d %10s %10s %9s %9s %8s %6d %10s %8s\n",
+			i+1, p.name, p.pid, humanKB(p.rssKB), pss, locked, humanKB(p.swapKB),
+			humanKB(p.pteKB), p.oomAdj, badness, bpf)
 	}
 	fmt.Printf("  TOTAL userspace across %d processes: RSS %s, swap %s\n",
 		len(procs), humanKB(totalRSS), humanKB(totalSwap))
+	fmt.Println(dim("  PSS splits shared pages between mappers (RSS double-counts them); LOCKED is unreclaimable"))
 	fmt.Println(dim("  kernel slab is charged to no process — if slab dominates, rank #1 is not the real consumer"))
 	fmt.Println()
 }
