@@ -45,7 +45,8 @@ log.
   stalls highlighted: allocations are waiting on reclaim), reclaim
   efficiency (pages freed per page scanned — red under 20%, the thrash
   signature), workingset refaults (reclaim eating the working set, not
-  cold cache), compaction stall/success/fail, oom_kill (red when
+  cold cache), compaction stall/success/fail with the failure rate (red
+  at ≥50% — fragmentation is not self-healing), oom_kill (red when
   nonzero), major faults, memory PSI (some/full over 10s), and the top
   3 shrinker-held caches (xfs-buf etc.) with per-window deltas —
   falling under pressure means reclaim is working; flat while pgscan
@@ -118,7 +119,9 @@ log.
 15. **Fragmentation** — buddy allocator state per zone; with root, the exact
     per-order availability for _normal_ allocations (excluding the
     HighAtomic/CMA reserves, via `/proc/pagetypeinfo`) plus the share of
-    Unmovable pageblocks that compaction cannot fix.
+    Unmovable pageblocks that compaction cannot fix, and the compaction
+    failure rate since boot — the single number that says whether the
+    fragmentation can self-heal (echoed in the summary when ≥20%).
 16. **OOM kill forensics** — past OOM kills parsed from the kernel ring
     buffer (`/dev/kmsg`): victim, the triggering allocation's order and
     gfp flags, and whether the kill was global or a cgroup limit;
@@ -128,7 +131,10 @@ log.
     merge-group membership, growth over the sample window, and (root only)
     a live sample of kmem tracepoints filtered to the culprit size classes,
     aggregated by allocating kernel function and process (`comm:pid`,
-    thread ids resolved to process ids via `/proc`).
+    thread ids resolved to process ids via `/proc`). The window also diffs
+    `/proc/vmstat`: page scan/steal with reclaim efficiency, direct-reclaim
+    allocation stalls, workingset refaults, compaction attempts with their
+    failure rate, and any OOM kill that fires mid-run.
 18. **Summary + WARNINGS** — severity-flagged stats, then every problem
     detected during the run collected into one list (most severe first),
     each with a hint on what to check or change.
@@ -142,6 +148,10 @@ collected and reported in the final **WARNINGS** section, `[CRIT]` first:
   kernel log and `/proc/vmstat`
 - fragmentation kills pending (no usable order-3 blocks), and past kills
   whose failing allocation was high-order or `GFP_NOFS`-restricted
+- compaction failing ≥50% of attempts (fragmentation cannot self-heal;
+  CRIT when zone Normal is already below order-3)
+- reclaim thrash (efficiency under 20% across the window), allocations
+  stalled in direct reclaim, or an OOM kill firing during the run
 - memory PSI stall levels; NUMA node exhaustion/imbalance
 - slab share of RAM; slab caches growing fast enough to fill RAM in hours
 - xfs-buf buffers holding meminfo-invisible memory; large "Other"
@@ -194,8 +204,9 @@ For permanently honest accounting on a debug host, boot with `slub_nomerge`.
 
 ## Safety
 
-The only kernel state ever modified is tracefs (four `kmem` event `enable`
-and `filter` files) during the sample window. Original contents are recorded
+The only kernel state ever modified is tracefs: the `kmem` event `enable`
+and `filter` files (four alloc events in the default run; live mode adds
+the two free events and enlarges the per-cpu trace `buffer_size_kb`). Original contents are recorded
 before the first write and restored in reverse order on: normal exit, error
 paths, panics (via defer), and SIGINT/SIGTERM/SIGHUP. Only SIGKILL can skip
 restoration. `-no-trace` guarantees zero writes anywhere.
