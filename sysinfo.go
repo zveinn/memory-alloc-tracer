@@ -56,6 +56,7 @@ func printVMSettings(mi meminfo) {
 
 	mfk, _ := row("vm.min_free_kbytes", "reclaim starts below this; too low = allocation stalls under bursts")
 	row("vm.watermark_scale_factor", "distance between reclaim watermarks (units of 0.01% of RAM)")
+	wbf, haveWBF := row("vm.watermark_boost_factor", "watermark boost after a fragmenting fallback (default 15000, 0 = off)")
 	row("vm.swappiness", "willingness to swap anon vs drop file cache")
 	vcp, haveVCP := row("vm.vfs_cache_pressure", "reclaim aggressiveness for dentry/inode caches (100 = neutral)")
 	zrm, _ := row("vm.zone_reclaim_mode", "nonzero = nodes reclaim locally before using other nodes")
@@ -121,6 +122,10 @@ func printVMSettings(mi meminfo) {
 		warnf(sevWarn, "dentries/inodes are never reclaimed at 0 — unbounded slab growth",
 			"vm.vfs_cache_pressure=0")
 	}
+	if haveWBF && wbf == 0 {
+		warnf(sevWarn, "restore the default (15000) — the boost reclaims/compacts right when kernel allocations steal movable pageblocks, the main defense against permanent Unmovable fragmentation",
+			"vm.watermark_boost_factor=0 disables the anti-fragmentation watermark boost")
+	}
 	if totalKB >= 64<<20 && mfk > 0 && mfk < totalKB/1000 {
 		warnf(sevInfo, "for large-RAM storage servers consider 1-2 GB (vm.min_free_kbytes) so reclaim starts before burst allocations fail",
 			"vm.min_free_kbytes is %s on a %s box (%.2f%% of RAM)",
@@ -147,7 +152,11 @@ func printDentryState() {
 	u := func(i int) uint64 { n, _ := strconv.ParseUint(f[i], 10, 64); return n }
 	total, unused, negative := u(0), u(1), u(4)
 	section("DENTRY STATE")
-	fmt.Printf("  total %d · unused (LRU) %d · negative %d\n", total, unused, negative)
+	negS := fmt.Sprintf("%d", negative)
+	if total > 0 {
+		negS += fmt.Sprintf(" (%.0f%% of total)", float64(negative)/float64(total)*100)
+	}
+	fmt.Printf("  total %d · unused (LRU) %d · negative %s\n", total, unused, negS)
 	fmt.Println(dim("  negative dentries cache failed lookups; they are pure overhead beyond a point"))
 	fmt.Println()
 	if negative > 1_000_000 && total > 0 && negative > total/3 {

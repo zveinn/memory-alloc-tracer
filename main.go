@@ -76,7 +76,7 @@ func run(sample time.Duration, noTrace bool, topSlabs, topProcs, nCulprits int) 
 
 	printDentryState()
 
-	procs := readProcs(mi["MemTotal"])
+	procs := readProcs(mi["MemTotal"] + mi["SwapTotal"])
 	printProcs(procs, topProcs)
 	cgs := readCgroupSlab()
 	printCgroupSlab(cgs, 12, mi["Slab"])
@@ -114,6 +114,7 @@ func run(sample time.Duration, noTrace bool, topSlabs, topProcs, nCulprits int) 
 			}
 			sizeLabels[c.objSize] = label
 		}
+		vmBefore := readVMStat(windowVMKeys...)
 		switch {
 		case noTrace:
 			fmt.Printf("---- observing slab growth for %s (read-only, tracing disabled) ----\n\n", sample)
@@ -136,6 +137,7 @@ func run(sample time.Duration, noTrace bool, topSlabs, topProcs, nCulprits int) 
 			growth = diffSlabs(slabs, after)
 		}
 		printGrowth(culpritCaches, growth, sample)
+		printVMWindow(vmBefore, readVMStat(windowVMKeys...), sample)
 	}
 	if attr != nil {
 		printAttribution(attr, sizeLabels)
@@ -285,6 +287,17 @@ func printSummary(mi meminfo, slabs []*slabCache, sysfs *slabSysfs,
 		}
 		if z.highAtomicKB > 0 {
 			fmt.Printf("  %s highatomic reserve fences off %s\n", tInfo(), humanKB(z.highAtomicKB))
+		}
+	}
+	// Whether the fragmentation above can self-heal: mostly-failing
+	// compaction means it cannot.
+	if vs := readVMStat("compact_success", "compact_fail"); len(vs) > 0 {
+		if attempts := vs["compact_success"] + vs["compact_fail"]; attempts >= 50 {
+			rate := float64(vs["compact_fail"]) / float64(attempts) * 100
+			if rate >= 20 {
+				fmt.Printf("  %s compaction failing %.0f%% of %d attempts — fragmentation is not self-healing\n",
+					sev(rate, 20, 50), rate, attempts)
+			}
 		}
 	}
 

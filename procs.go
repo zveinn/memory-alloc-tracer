@@ -25,7 +25,9 @@ type procInfo struct {
 
 func (p *procInfo) immune() bool { return p.oomAdj <= -1000 }
 
-func readProcs(totalRAMKB uint64) []*procInfo {
+// totalKB is RAM + swap: the kernel's oom_badness() scales oom_score_adj
+// against totalram_pages() + total_swap_pages in the global-OOM case.
+func readProcs(totalKB uint64) []*procInfo {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
@@ -36,7 +38,7 @@ func readProcs(totalRAMKB uint64) []*procInfo {
 		if err != nil {
 			continue
 		}
-		p := readOneProc(pid, totalRAMKB)
+		p := readOneProc(pid, totalKB)
 		if p != nil {
 			out = append(out, p)
 		}
@@ -52,7 +54,7 @@ func readProcs(totalRAMKB uint64) []*procInfo {
 	return out
 }
 
-func readOneProc(pid int, totalRAMKB uint64) *procInfo {
+func readOneProc(pid int, totalKB uint64) *procInfo {
 	dir := "/proc/" + strconv.Itoa(pid)
 	st, err := os.ReadFile(dir + "/status")
 	if err != nil {
@@ -68,7 +70,7 @@ func readOneProc(pid int, totalRAMKB uint64) *procInfo {
 		v := func() uint64 { n, _ := strconv.ParseUint(fields[1], 10, 64); return n }
 		switch fields[0] {
 		case "Name:":
-			p.name = fields[1]
+			p.name = strings.Join(fields[1:], " ") // comm may contain spaces (prctl)
 		case "VmRSS:":
 			p.rssKB = v()
 			haveRSS = true
@@ -87,10 +89,11 @@ func readOneProc(pid int, totalRAMKB uint64) *procInfo {
 		p.oomAdj, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}
 	// Mirror oom_badness(): pages of RSS+swap+pagetables, then
-	// oom_score_adj shifts the score by adj/1000 of total RAM; eligible
+	// oom_score_adj shifts the score by adj/1000 of RAM+swap; eligible
 	// tasks never score below 1.
-	points := int64(p.rssKB+p.swapKB+p.pteKB) / 4 // KB -> 4K pages
-	points += int64(p.oomAdj) * int64(totalRAMKB/4) / 1000
+	pageKB := uint64(os.Getpagesize()) / 1024
+	points := int64((p.rssKB + p.swapKB + p.pteKB) / pageKB)
+	points += int64(p.oomAdj) * (int64(totalKB/pageKB) / 1000) // kernel truncates totalpages/1000 first
 	if points < 1 {
 		points = 1
 	}

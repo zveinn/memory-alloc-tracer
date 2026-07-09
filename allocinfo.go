@@ -30,10 +30,14 @@ func readAllocinfo() []allocSite {
 		if len(fields) < 3 {
 			continue
 		}
-		bytes, err := strconv.ParseUint(fields[0], 10, 64)
+		// The size column is signed: a call site can transiently report
+		// negative live bytes under allocation profiling. Keep the line
+		// (dropping it would understate the total) but floor it at zero.
+		signed, err := strconv.ParseInt(fields[0], 10, 64)
 		if err != nil {
 			continue // header lines
 		}
+		bytes := uint64(max(signed, 0))
 		calls, err := strconv.ParseUint(fields[1], 10, 64)
 		if err != nil {
 			continue

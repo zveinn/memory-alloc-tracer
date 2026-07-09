@@ -570,8 +570,16 @@ func paneVM(w, h int, prev, cur *liveSnap) []string {
 	out = append(out, refault)
 	comp := fmt.Sprintf(" compaction  stall +%d · ok +%d · fail +%d",
 		dv("compact_stall"), dv("compact_success"), dv("compact_fail"))
-	if dv("compact_fail") > 0 {
-		comp = yellow(comp)
+	// Failure rate = "will fragmentation self-heal": mostly-failing
+	// compaction means the blocks are pinned by Unmovable pages.
+	if att := dv("compact_success") + dv("compact_fail"); att > 0 {
+		rate := float64(dv("compact_fail")) / float64(att) * 100
+		comp += fmt.Sprintf(" (%.0f%% failing)", rate)
+		if rate >= 50 {
+			comp = red(comp)
+		} else if dv("compact_fail") > 0 {
+			comp = yellow(comp)
+		}
 	}
 	out = append(out, comp)
 	oom := fmt.Sprintf(" oom_kill    +%d (total %d)", dv("oom_kill"), cur.vm["oom_kill"])
@@ -738,6 +746,8 @@ func paneFrag(w, h int, prev, cur *liveSnap) []string {
 	order, exact := zc.maxUsableOrder()
 	status := fmt.Sprintf(" max usable order: %d (%s)", order, humanKB(pageKB<<max(order, 0)))
 	switch {
+	case order < 0:
+		status = red(" no usable free blocks  ← all allocations failing")
 	case order < 3:
 		status = red(status + "  ← 32KB allocs failing")
 	case order < 5:

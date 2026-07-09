@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // meminfo holds /proc/meminfo values in KiB.
@@ -423,8 +424,126 @@ func printFrag(zones []*zoneFrag) {
 		}
 	}
 	if vs := readVMStat("compact_stall", "compact_fail", "compact_success"); len(vs) > 0 {
-		fmt.Printf("  compaction since boot: stalls %d · success %d · fail %d\n",
+		line := fmt.Sprintf("  compaction since boot: stalls %d · success %d · fail %d",
 			vs["compact_stall"], vs["compact_success"], vs["compact_fail"])
+		// The failure rate answers "will this self-heal": compaction is the
+		// kernel's only fix for fragmentation, and it fails when the blocks
+		// are pinned by Unmovable (slab/kernel) pages — the pageblock share
+		// printed above. A high rate means the fragmentation is permanent.
+		if attempts := vs["compact_success"] + vs["compact_fail"]; attempts >= 50 {
+			rate := float64(vs["compact_fail"]) / float64(attempts) * 100
+			rs := fmt.Sprintf(" · %.0f%% failing", rate)
+			switch {
+			case rate >= 50:
+				rs = red(rs)
+			case rate >= 20:
+				rs = yellow(rs)
+			}
+			line += rs
+			if rate >= 50 {
+				fragged := false
+				for _, z := range zones {
+					if o, _ := z.maxUsableOrder(); z.zone == "Normal" && o < 3 {
+						fragged = true
+					}
+				}
+				if fragged {
+					warnf(sevCrit, "zone Normal is already fragmented AND compaction cannot fix it — high-order allocations keep failing until the Unmovable consumer (slab) shrinks or the host reboots",
+						"%.0f%% of %d compaction attempts have failed", rate, attempts)
+				} else {
+					warnf(sevWarn, "fragmentation will not self-heal: the pages blocking compaction are Unmovable (slab/kernel) — see the pageblock share and slab sections for the consumer",
+						"%.0f%% of %d compaction attempts have failed", rate, attempts)
+				}
+			}
+		}
+		fmt.Println(line)
+	}
+	fmt.Println()
+}
+
+// windowVMKeys are the kernel "struggle" counters diffed across the sample
+// window. Since-boot totals blur into history; the window deltas answer
+// "is the kernel fighting for memory right now".
+var windowVMKeys = []string{
+	"pgscan_kswapd", "pgscan_direct", "pgsteal_kswapd", "pgsteal_direct",
+	"allocstall_dma", "allocstall_dma32", "allocstall_normal",
+	"allocstall_movable", "allocstall_device",
+	"compact_stall", "compact_success", "compact_fail",
+	"workingset_refault_file", "workingset_refault_anon", "oom_kill",
+}
+
+// printVMWindow reports reclaim/compaction activity across the observation
+// window, mirroring the live-mode pane for one-shot runs.
+func printVMWindow(before, after map[string]uint64, window time.Duration) {
+	if len(before) == 0 || len(after) == 0 {
+		return
+	}
+	d := func(k string) uint64 {
+		if after[k] < before[k] {
+			return 0 // counter reset
+		}
+		return after[k] - before[k]
+	}
+	scanned := d("pgscan_kswapd") + d("pgscan_direct")
+	stolen := d("pgsteal_kswapd") + d("pgsteal_direct")
+	stalls := d("allocstall_dma") + d("allocstall_dma32") + d("allocstall_normal") +
+		d("allocstall_movable") + d("allocstall_device")
+	refaults := d("workingset_refault_file") + d("workingset_refault_anon")
+	compAtt := d("compact_success") + d("compact_fail")
+	section(fmt.Sprintf("RECLAIM ACTIVITY over %s window", window))
+	if scanned == 0 && stalls == 0 && compAtt == 0 && d("oom_kill") == 0 {
+		fmt.Printf("  idle — no page scanning, allocation stalls, or compaction\n\n")
+		return
+	}
+	scan := fmt.Sprintf("  pgscan     kswapd +%d · direct +%d · alloc stalls +%d",
+		d("pgscan_kswapd"), d("pgscan_direct"), stalls)
+	if d("pgscan_direct") > 0 || stalls > 0 {
+		scan = yellow(scan) // direct reclaim = allocations are waiting on reclaim
+	}
+	fmt.Println(scan)
+	steal := fmt.Sprintf("  pgsteal    kswapd +%d · direct +%d", d("pgsteal_kswapd"), d("pgsteal_direct"))
+	if scanned > 0 {
+		eff := float64(stolen) / float64(scanned) * 100
+		effS := fmt.Sprintf(" · efficiency %.0f%%", eff)
+		switch {
+		case eff < 20:
+			effS = red(effS)
+		case eff < 50:
+			effS = yellow(effS)
+		}
+		steal += effS
+		// Thousands of pages scanned at low yield is the thrash signature:
+		// reclaim runs flat out and frees almost nothing.
+		if eff < 20 && scanned >= 10000 {
+			warnf(sevWarn, "reclaim is scanning frantically and freeing little — check refaults, PSI, and the shrinker section for pinned caches",
+				"reclaim efficiency %.0f%% during the window (scanned %d pages, freed %d)", eff, scanned, stolen)
+		}
+	}
+	fmt.Println(steal)
+	ref := fmt.Sprintf("  refaults   file +%d · anon +%d", d("workingset_refault_file"), d("workingset_refault_anon"))
+	if refaults > 10000 {
+		ref = yellow(ref + "  (reclaim is eating the working set, not cold cache)")
+	}
+	fmt.Println(ref)
+	comp := fmt.Sprintf("  compaction stalls +%d · success +%d · fail +%d",
+		d("compact_stall"), d("compact_success"), d("compact_fail"))
+	if compAtt > 0 {
+		rate := float64(d("compact_fail")) / float64(compAtt) * 100
+		rs := fmt.Sprintf(" · %.0f%% failing", rate)
+		if rate >= 50 {
+			rs = red(rs)
+		}
+		comp += rs
+	}
+	fmt.Println(comp)
+	if stalls > 0 {
+		warnf(sevWarn, "allocations are blocking on direct reclaim — latency spikes precede OOM; see reclaim efficiency and PSI",
+			"%d allocations stalled in direct reclaim during the %s window", stalls, window)
+	}
+	if k := d("oom_kill"); k > 0 {
+		fmt.Println(red(fmt.Sprintf("  oom_kill   +%d DURING THIS RUN", k)))
+		warnf(sevCrit, "the OOM killer fired while this tool was running — see the OOM forensics section for the victim",
+			"%d OOM kill(s) during the %s observation window", k, window)
 	}
 	fmt.Println()
 }

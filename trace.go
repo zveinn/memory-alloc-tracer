@@ -181,7 +181,9 @@ func (res *traceResult) parseLine(line string, sizes map[uint64]bool, st *symtab
 var taskCache = map[string]string{}
 
 func resolveTask(comm, tid string) string {
-	if v, ok := taskCache[tid]; ok {
+	// A cached entry whose comm no longer matches means the tid was
+	// recycled by another process (or renamed via prctl) — re-resolve.
+	if v, ok := taskCache[tid]; ok && (v == comm || strings.HasPrefix(v, comm+":")) {
 		return v
 	}
 	if len(taskCache) > 1<<16 {
