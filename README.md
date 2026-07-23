@@ -2,12 +2,6 @@
 
 <img width="1249" height="683" alt="image" src="https://github.com/user-attachments/assets/da97331c-ecb6-4855-9dde-f8009ce7e7ff" />
 
-Diagnoses the "OOM with plenty of free RAM" failure pattern: unbounded kernel
-slab growth (e.g. filesystem inode caches on large-namespace object-storage
-hosts), SLUB merged-cache misattribution, physical memory fragmentation, and
-the blind spot where the OOM killer shoots the largest userspace process even
-though the kernel itself owns the memory.
-
 ## Build & run
 
 ```bash
