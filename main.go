@@ -145,6 +145,7 @@ func run(sample time.Duration, noTrace bool, topSlabs, topProcs, nCulprits int) 
 
 	printSummary(mi, slabs, sysfs, lockstep, culpritCaches, procs, zones, growth, attr)
 	printWarnings()
+	fmt.Println("TIME: ", time.Now())
 	return 0
 }
 
